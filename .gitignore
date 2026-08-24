@@ -1,7 +1,36 @@
+# Dependencies
 node_modules/
-.env
-.DS_Store
-*.log
+
+# Build output
 dist/
-build/
+out/
 .cache/
+
+# Native binaries
+native/systemaudio
+
+# Logs
+*.log
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# User data / secrets — NEVER commit these
+cue-data.json
+*.env
+.env
+.env.*
+!.env.example
+
+# Temporary / editor files
+Untitled-*
+*.tmp
+*.bak
+
+# Kiro IDE internals — hide spec/steering from public repo
+.kiro/
+
+# Electron dist cache
+node_modules/electron/dist/electron.exe.bak
+
