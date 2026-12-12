@@ -93,3 +93,28 @@ test('DeepgramStreamingSTT strips deepgram/ prefix from model name', () => {
   assert.equal(stream.type, 'streaming');
   assert.equal(stream.instance.model, 'nova-3');
 });
+
+test('OpenRouter STT defaults to microsoft/mai-transcribe-2 and migrates legacy qwen model', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+
+  const storeSource = fs.readFileSync(path.join(__dirname, '..', 'src/store.js'), 'utf8');
+  assert.ok(storeSource.includes("sttModel: 'microsoft/mai-transcribe-2'"), 'store.js should default to microsoft/mai-transcribe-2');
+  assert.ok(!storeSource.includes("sttModel: 'qwen/qwen3-asr-flash-2026-02-10'"), 'store.js default should not be qwen');
+
+  const htmlSource = fs.readFileSync(path.join(__dirname, '..', 'renderer/index.html'), 'utf8');
+  assert.ok(htmlSource.includes('value="microsoft/mai-transcribe-2"'), 'renderer/index.html should include microsoft/mai-transcribe-2 option');
+  assert.ok(!htmlSource.includes('value="qwen/qwen3-asr-flash-2026-02-10"'), 'renderer/index.html should not include legacy qwen option');
+
+  const sttSource = fs.readFileSync(path.join(__dirname, '..', 'src/stt.js'), 'utf8');
+  assert.ok(sttSource.includes("'microsoft/mai-transcribe-2'"), 'src/stt.js should use microsoft/mai-transcribe-2 as openrouter default');
+
+  const stt = createSTT({
+    sttProvider: 'openrouter',
+    sttModel: 'qwen/qwen3-asr-flash-2026-02-10',
+    apiKeys: { openrouter: 'test-key' }
+  });
+  assert.equal(stt.available, true);
+  assert.deepEqual(stt.providers, ['openrouter']);
+});
+

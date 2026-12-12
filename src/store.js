@@ -9,12 +9,15 @@ const FILE = path.join(app.getPath('userData'), 'cue-data.json');
 // Cap on the user's custom response rules. Generous but bounded: anything longer
 // should live in a real prompt file, not in a settings field.
 const MAX_AI_RULES_CHARS = 2000;
+const MAX_PROMPT_TEMPLATE_CHARS = 3000;
 
 const DEFAULTS = {
-  provider: 'openai',
+  provider: 'openrouter',
   sttProvider: 'auto',
-  sttModel: 'qwen/qwen3-asr-flash-2026-02-10',
-  ignoreMic: false,
+  sttModel: 'microsoft/mai-transcribe-2',
+  ignoreMic: true,
+  customRoleTitle: '',
+  promptTemplate: '',
   localWhisper: {
     modelId: 'base.en',
     language: 'auto',
@@ -51,7 +54,7 @@ const DEFAULTS = {
     // (the previous default here) was retired by Google on 2026-03-03 and 404s
     // on every request. gemini-2.5-flash is current and free-tier available.
     gemini: { fast: 'gemini-2.5-flash', smart: 'gemini-2.5-flash' },
-    openrouter: { fast: 'openai/gpt-4o-mini', smart: 'anthropic/claude-3.5-sonnet' },
+    openrouter: { fast: 'anthropic/claude-haiku-5.5:nitro', smart: 'google/gemini-4-hydrogen:nitro' },
     custom: { fast: '', smart: '' },
     ollama: { fast: 'llama3.2', smart: 'llama3.3' },
     groq: { fast: 'llama-3.1-8b-instant', smart: 'llama-3.3-70b-versatile' },
@@ -70,6 +73,8 @@ function deepMerge(base, over) {
     } else {
       if (k === 'aiRules' && typeof over[k] === 'string') {
         out[k] = over[k].slice(0, MAX_AI_RULES_CHARS);
+      } else if (k === 'promptTemplate' && typeof over[k] === 'string') {
+        out[k] = over[k].slice(0, MAX_PROMPT_TEMPLATE_CHARS);
       } else {
         out[k] = over[k];
       }
@@ -82,14 +87,16 @@ function load() {
   if (data) return data;
   try { data = deepMerge(DEFAULTS, JSON.parse(fs.readFileSync(FILE, 'utf8'))); }
   catch { data = deepMerge(DEFAULTS, {}); }
-
-
+  if (data.sttModel === 'qwen/qwen3-asr-flash-2026-02-10') {
+    data.sttModel = 'microsoft/mai-transcribe-2';
+  }
   return data;
 }
 function save() { try { fs.writeFileSync(FILE, JSON.stringify(data, null, 2)); } catch (e) { /* ignore */ } }
 
 module.exports = {
   MAX_AI_RULES_CHARS,
+  MAX_PROMPT_TEMPLATE_CHARS,
   getSettings() { return load(); },
   setSettings(patch) {
     load();

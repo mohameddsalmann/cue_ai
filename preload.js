@@ -11,7 +11,9 @@ contextBridge.exposeInMainWorld('cue', {
   whisperModelDelete: (modelId) => ipcRenderer.invoke('whisper:model-delete', modelId),
   whisperModelImport: (modelId) => ipcRenderer.invoke('whisper:model-import', modelId),
   platformInfo: () => ipcRenderer.invoke('platform:info'),
+  compilePromptTemplate: (draft) => ipcRenderer.invoke('template:compile', draft),
   ask: (payload) => ipcRenderer.send('ask', payload),
+  cancelAsk: () => ipcRenderer.send('ask:cancel'),
   captureToggle: () => ipcRenderer.invoke('capture:toggle').catch((err) => {
     console.error('[cue] captureToggle error', err);
     return false;

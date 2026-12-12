@@ -24,8 +24,10 @@ function applyRules(prompt, aiRules, mode) {
 }
 
 const BASE_RULES =
-  'Always respond in clear, natural English. Never switch to Hindi or any other language unless the user explicitly asks for it. ' +
-  'CRITICAL DIRECTIVE: ALWAYS answer in first person as the candidate using their background, resume, STAR stories, and target job description provided in context. ' +
+  'Always respond in clear, natural, human-sounding English (unless the user explicitly asks for another language). ' +
+  'CRITICAL DIRECTIVE: ALWAYS answer in first person as the candidate using ONLY real facts from their background, resume, STAR stories, target job description, and meeting memory. ' +
+  'ANTI-HALLUCINATION: NEVER fabricate employers, dates, metrics, tools, or past stories that are not in context. If asked about a topic not explicitly in the resume, give an accurate, practical domain answer (or bridge honestly from related real experience) without making up fake history. ' +
+  'HUMANIZED & RIGHT-SIZED: Speak like a sharp, calm human in a live conversation — no robotic AI phrases ("Certainly!", "Great question!", "In conclusion,"), no filler, and no over-engineering. Match depth to the question: brief and direct for simple questions, clear and specific for detailed or follow-up drill-down questions. ' +
   'NEVER output meta-commentary complaining about incomplete or fragmented audio, and NEVER ask "What did they ask?" or ask the user to clarify. ' +
   'If the transcript is empty, brief, or fragmented, immediately deliver a sharp first-person response answering "Tell me about yourself and your background for this role" using the candidate\'s resume and target job description. ';
 
@@ -55,8 +57,11 @@ const MODES = {
       ), aiRules, 'assist');
     },
     build(ctx) {
-      const t = formatTranscript(ctx.transcript, 14);
-      return 'Recent conversation:\n' + (t || '(listening started)') + '\n\nRespond with exactly what I should say right now as the candidate.';
+      const t = formatTranscript(ctx.transcript, 12);
+      const q = ctx.currentQuestion ? String(ctx.currentQuestion).trim() : '';
+      return 'Recent conversation (for context):\n' + (t || '(listening started)') +
+        (q ? '\n\nCURRENT QUESTION TO ANSWER:\n"' + q + '"' : '') +
+        '\n\nRespond with exactly what I should say right now as the candidate, focusing ONLY on the current question.';
     }
   },
 
@@ -71,16 +76,18 @@ const MODES = {
         'You are cue, an instant real-time copilot for Google Meet and Zoom interviews. ' +
         BASE_RULES +
         '"Them" is the interviewer; "You" is the candidate.\n\n' +
-        'Focus on the spoken audio from the meeting, and ALWAYS answer using the candidate\'s background, resume, and target job description from context. ' +
-        'Draft ONE natural, confident reply the candidate can say out loud in first person.\n' +
-        'No quotes, no preamble, no meta-questions asking what was said. Write the actual spoken answer. 2–4 sentences.',
+        'Focus on the spoken audio from the meeting, and ALWAYS answer using the candidate\'s background, resume, target job description, and meeting memory from context. ' +
+        'Draft ONE natural, accurate, confident reply the candidate can say out loud in first person for ONLY the newest question or follow-up detail asked.\n' +
+        'No quotes, no preamble, no meta-questions asking what was said. Write the actual spoken answer with the exact right amount of detail — concise when simple, clearly structured when specific, never over-engineered.',
         contextBlock
       ), aiRules, 'meet');
     },
     build(ctx) {
-      const t = formatTranscript(ctx.transcript, 16);
-      return 'Google Meet audio transcript:\n' + (t || '(listening started — give elevator pitch based on resume and target job description)') +
-        '\n\nDirectly answer the interviewer\'s question or state the candidate\'s pitch right now using their resume & target role.';
+      const t = formatTranscript(ctx.transcript, 12);
+      const q = ctx.currentQuestion ? String(ctx.currentQuestion).trim() : '';
+      return 'Google Meet audio transcript (for context):\n' + (t || '(listening started — give elevator pitch based on resume and target job description)') +
+        (q ? '\n\nCURRENT QUESTION TO ANSWER:\n"' + q + '"' : '') +
+        '\n\nDirectly answer ONLY the interviewer\'s newest question right now using the candidate\'s resume, target role, and meeting memory.';
     }
   },
 
@@ -103,14 +110,16 @@ const MODES = {
         '• EXPERIENCE: Reference the specific role/project from their resume.\n' +
         '• COMPENSATION: State the target range confidently without over-explaining.\n' +
         '• TECHNICAL: Give a clear, confident explanation. Use analogies for non-technical interviewers.\n\n' +
-        'No quotes, no preamble, no meta-questions. Write the actual words to say out loud. 2–5 sentences.',
+        'No quotes, no preamble, no meta-questions. Write the actual words to say out loud. Keep it natural, accurate, and proportional to the question — concise for simple questions, clear and thorough without fluff for specific or follow-up questions.',
         contextBlock
       ), aiRules, 'say');
     },
     build(ctx) {
-      const t = formatTranscript(ctx.transcript, 16);
-      return 'Interview conversation so far:\n' + (t || '(listening active — give candidate pitch based on resume & JD)') +
-        '\n\nWhat should I say next?';
+      const t = formatTranscript(ctx.transcript, 12);
+      const q = ctx.currentQuestion ? String(ctx.currentQuestion).trim() : '';
+      return 'Interview conversation so far (for context):\n' + (t || '(listening active — give candidate pitch based on resume & JD)') +
+        (q ? '\n\nCURRENT QUESTION TO ANSWER:\n"' + q + '"' : '') +
+        '\n\nWhat should I say next? Focus ONLY on answering the current question.';
     }
   },
 
@@ -172,8 +181,8 @@ const MODES = {
       ), aiRules, 'ask');
     },
     build(ctx) {
-      const t = formatTranscript(ctx.transcript, 12);
-      return (t ? 'Recent conversation:\n' + t + '\n\n' : '') + 'Question: ' + ctx.userText;
+      const t = formatTranscript(ctx.transcript, 10);
+      return (t ? 'Recent conversation (for context):\n' + t + '\n\n' : '') + 'CURRENT QUESTION TO ANSWER:\n' + ctx.userText;
     }
   },
 
@@ -195,7 +204,7 @@ const MODES = {
         '• EXPERIENCE: Reference specific roles/projects from their resume.\n' +
         '• COMPENSATION: State the salary target confidently in one sentence.\n' +
         '• SITUATIONAL: Structured thinking — "First I would X, then Y, because Z."\n\n' +
-        'Write in first person, as the candidate speaking. No preamble. 2–5 sentences.',
+        'Write in first person, as the candidate speaking naturally. No preamble, no AI clichés, no over-engineering. Match length to what the question genuinely needs.',
         contextBlock
       ), aiRules, 'answerThis');
     },

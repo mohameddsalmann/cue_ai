@@ -125,12 +125,12 @@
 
       <!-- Tab: Keys -->
       <div class="s-body s-tab-pane" data-pane="keys">
-        <label class="s-label">Provider</label>
+        <label class="s-label">Provider <span class="s-hint">OpenRouter recommended — 1 key for LLM + meeting audio</span></label>
         <div class="s-seg" id="provider-seg">
+          <button data-provider="openrouter">OpenRouter</button>
           <button data-provider="openai">OpenAI</button>
           <button data-provider="anthropic">Anthropic</button>
           <button data-provider="gemini">Gemini</button>
-          <button data-provider="openrouter">OpenRouter</button>
           <button data-provider="custom">Custom</button>
           <button data-provider="ollama">Ollama</button>
           <button data-provider="groq">Groq</button>
@@ -139,10 +139,10 @@
         </div>
 
         <label class="s-label">API keys &amp; URLs <span class="s-hint">stored locally · never sent to any server</span></label>
+        <div class="s-field"><span>OpenRouter</span><input id="key-openrouter" type="password" placeholder="sk-or-v1-..." autocomplete="off" /></div>
         <div class="s-field"><span>OpenAI</span><input id="key-openai" type="password" placeholder="sk-..." autocomplete="off" /></div>
         <div class="s-field"><span>Anthropic</span><input id="key-anthropic" type="password" placeholder="sk-ant-..." autocomplete="off" /></div>
         <div class="s-field"><span>Gemini</span><input id="key-gemini" type="password" placeholder="AIza..." autocomplete="off" /></div>
-        <div class="s-field"><span>OpenRouter</span><input id="key-openrouter" type="password" placeholder="sk-or-v1-..." autocomplete="off" /></div>
         <div class="s-field"><span>Deepgram</span><input id="key-deepgram" type="password" placeholder="dg-..." autocomplete="off" /></div>
         <div class="s-field"><span>Custom</span><input id="key-custom" type="password" placeholder="optional" autocomplete="off" /></div>
         <div class="s-field"><span>MiniMax</span><input id="key-minimax" type="password" placeholder="MiniMax API key" autocomplete="off" /></div>
@@ -191,7 +191,11 @@
         <div id="stt-model-wrap" style="margin-top: 12px;">
           <label class="s-label" for="stt-model-select">Cloud Transcription Model</label>
           <select id="stt-model-select" class="s-select">
-            <option value="qwen/qwen3-asr-flash-2026-02-10">qwen/qwen3-asr-flash-2026-02-10 (Fast & Smart ASR)</option>
+            <option value="microsoft/mai-transcribe-2.5">microsoft/mai-transcribe-2.5 (Newest · 60 langs &amp; mixed-language)</option>
+            <option value="moondream/parakeet-ultra">moondream/parakeet-ultra (Ultra-Fast 0.6B · Lowest Latency)</option>
+            <option value="cohere/transcribe-2-nano">cohere/transcribe-2-nano (Fast Nano ASR)</option>
+            <option value="qwen/qwen-audio-3.1-asr-flash">qwen/qwen-audio-3.1-asr-flash (Fast Flash ASR + Context Hints)</option>
+            <option value="microsoft/mai-transcribe-2">microsoft/mai-transcribe-2 (MAI-Transcribe 2)</option>
             <option value="deepgram/nova-3">deepgram/nova-3 (Ultra-Low Latency Streaming)</option>
             <option value="openai/whisper-large-v3-turbo">openai/whisper-large-v3-turbo</option>
             <option value="whisper-1">whisper-1 (OpenAI)</option>
@@ -246,7 +250,13 @@
 
       <!-- Tab: Profile -->
       <div class="s-body s-tab-pane hidden" data-pane="profile">
-        <label class="s-label">Your resume <span class="s-hint">paste full resume, or import a PDF/DOCX</span></label>
+        <label class="s-label" for="custom-role-title">Your target job / role <span class="s-hint">any field — cue builds your prompt template from this</span></label>
+        <div class="s-field">
+          <span>Role Title</span>
+          <input id="custom-role-title" type="text" placeholder="e.g. IT Business Analyst, Data Scientist, HR Manager, Financial Analyst…" autocomplete="off" />
+        </div>
+
+        <label class="s-label" style="margin-top:10px;">Your resume <span class="s-hint">paste full resume, or import a PDF/DOCX</span></label>
         <div class="s-field s-upload"><span class="s-filename" id="resume-filename"></span><button class="s-upload-btn" id="upload-resume-btn">Import PDF/DOCX</button></div>
         <textarea id="resume-text" rows="7" spellcheck="false" placeholder="Paste your full resume here. cue will extract Name, Summary, Experience, Skills, Projects, and Education automatically."></textarea>
 
@@ -281,17 +291,23 @@
 
       <!-- Tab: Style -->
       <div class="s-body s-tab-pane hidden" data-pane="style">
-        <label class="s-label">AI rules <span class="s-hint">how the AI should write its responses</span></label>
-        <textarea id="ai-rules" rows="10" spellcheck="false" maxlength="2000" placeholder="e.g.
+        <label class="s-label" for="prompt-template">Prompt Template <span class="s-hint">auto-built from your Role, JD &amp; CV — or customize below</span></label>
+        <div class="whisper-actions" style="margin-bottom:6px;">
+          <button type="button" id="load-role-template-btn" class="s-action">Convert my Profile to Template</button>
+          <button type="button" id="clear-role-template-btn" class="s-action">Auto-convert (Default)</button>
+        </div>
+        <textarea id="prompt-template" rows="6" spellcheck="false" maxlength="3000" placeholder="Leave blank to auto-convert your Role Title, Job Description, and CV into a tailored LLM prompt template on every question. Click 'Convert my Profile to Template' to preview or edit it. Variables: {{role}}, {{domain_terms}}, {{category}}, {{strategy}}, {{question}}, {{cv}}, {{jd}}, {{memory}}, {{transcript}}"></textarea>
+        <div class="s-counter"><span id="prompt-template-count">0</span> / 3000</div>
+
+        <label class="s-label" style="margin-top:12px;">AI rules <span class="s-hint">extra tone or style rules</span></label>
+        <textarea id="ai-rules" rows="5" spellcheck="false" maxlength="2000" placeholder="e.g.
 - Never use em-dashes.
-- Reply in 2-3 short bullet points.
-- Use a casual, first-person tone.
-- Avoid jargon; explain technical terms.
-- Don&#39;t start with &quot;I&quot;.
+- Use simple, natural spoken English.
+- Avoid jargon; explain business impact clearly.
 "></textarea>
         <div class="s-counter"><span id="ai-rules-count">0</span> / 2000</div>
         <div class="s-hint-block">
-          These rules tell cue <strong>how</strong> to write, not <strong>what</strong> to say. Use one imperative sentence per line (e.g. <em>Never use em-dashes.</em>). They apply to every mode except coding-problem solves (LeetCode), which stays strict. Stored locally; never sent anywhere except the AI provider when cue answers a question.
+          Works for <strong>any job or domain</strong>: enter your Role Title, JD, and CV in Profile, and cue automatically converts them into an anti-hallucination, humanized prompt template tailored to your exact role.
         </div>
       </div>
 

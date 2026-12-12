@@ -15,6 +15,7 @@
   "homepage": "https://github.com/mohameddsalmann/cue_ai#readme",
   "scripts": {
     "start": "electron .",
+    "start:hidden": "node scripts/launch-hidden.js",
     "test": "node --test test/*.test.js",
     "postinstall": "node scripts/rename-electron.js",
     "prepare:whisper": "node scripts/prepare-whisper-runtime.js",

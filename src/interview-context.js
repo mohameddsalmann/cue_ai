@@ -212,8 +212,8 @@ function buildInterviewContext(settings, mode, transcript) {
         );
       } else {
         blocks.push(
-          '(No STAR stories provided — construct a plausible story from the candidate\'s experience above. ' +
-          'Be specific and grounded, avoid generic statements.)'
+          '(No separate STAR stories provided — ONLY use real experiences explicitly present in the candidate\'s CV above. ' +
+          'NEVER invent fake projects, companies, or metrics. If no exact past story exists in the CV, explain clearly and honestly how you approach that situation grounded in your real background.)'
         );
       }
       if (workStyle) blocks.push('Work Style / Values:\n' + clip(workStyle, 400));

@@ -18,7 +18,9 @@ const { MODES } = require('./src/prompts');
 const { rms16 } = require('./src/wav');
 const { createStreamingSTT } = require('./src/stt-streaming');
 const { AdaptiveVAD, AudioRingBuffer } = require('./src/vad');
-const { buildInterviewContext, detectCategory } = require('./src/interview-context');
+const { UtteranceSegmenter } = require('./src/utterance-segmenter');
+const { SessionMemory, buildContextPacket } = require('./src/session-memory');
+const { compilePromptTemplate } = require('./src/prompt-templates');
 const { startAppLink, stopAppLink, recordEvent, appLinkConsentState, revokeAppLinkCaller } = require('./src/applink');
 
 // macOS system-audio loopback (the "them" channel via getDisplayMedia) does not
@@ -59,14 +61,16 @@ let permWin = null;
 // -------- capture / transcript state --------
 const state = { capturing: false, busy: false, transcribing: { you: false, them: false } };
 let sttDisabled = false; // set when the key can't reach any speech model (stops retry spam)
-const buffers = { you: [], them: [] };
 const transcript = []; // { channel, text, ts } — capped at MAX_TRANSCRIPT_TURNS
+const sessionMemory = new SessionMemory();
 const MAX_TRANSCRIPT_TURNS = 200; // ~30–40 minutes of conversation at normal pace
-const FLUSH_MS = 900;
-const STREAM_INACTIVITY_MS = 45000; // abort a stalled LLM stream so state.busy can't wedge forever
-const MIN_BYTES = Math.floor(16000 * 2 * 0.12); // ~0.12s
-const RMS_GATE = 180;
-let flushTimer = null;
+const STREAM_INACTIVITY_MS = 28000; // abort a stalled LLM stream so state.busy can't wedge forever
+const MIN_BYTES = Math.floor(16000 * 2 * 0.16); // ~0.16s
+const RMS_GATE = 170;
+const MAX_BATCH_QUEUE = 3; // bounded queue per channel so slow network never lags behind live audio
+const batchQueues = { you: [], them: [] };
+let cachedBatchSTT = null;
+let activeStreamAbort = null;
 let whisperModelManager = null;
 let localWhisperTranscriber = null;
 let activeWhisperModelId = null;
@@ -92,10 +96,35 @@ const vad = {
     onSpeechEnd: (dur) => send('vad:state', { channel: 'them', speaking: false, durationMs: dur })
   })
 };
-// Pre-speech ring buffers (300ms) so we never clip the start of a word
+// Pre-speech ring buffers (300ms) for streaming mode
 const ringBuffers = {
   you: new AudioRingBuffer(300, 16000),
   them: new AudioRingBuffer(300, 16000)
+};
+
+// VAD-driven utterance segmenters for batch cloud STT (OpenRouter / OpenAI / Groq / Gemini):
+// emits complete spoken phrases with pre-roll instead of chopping mid-word on a fixed timer.
+function createBatchSegmenter(channel) {
+  return new UtteranceSegmenter({
+    channel,
+    preRollMs: 220,
+    minUtteranceMs: 160,
+    maxUtteranceMs: 6000,
+    overlapMs: 220,
+    vadOptions: channel === 'them'
+      ? { onsetThreshold: 175, offsetThreshold: 105, silenceFrames: 13 } // ~390ms trailing silence for snappy live STT
+      : { onsetThreshold: 210, offsetThreshold: 125, silenceFrames: 14 },
+    onSpeechState: (ch, speaking, durationMs) => {
+      send('vad:state', { channel: ch, speaking, durationMs });
+    },
+    onUtterance: (ch, pcm) => {
+      enqueueBatchUtterance(ch, pcm);
+    }
+  });
+}
+const batchSegmenters = {
+  you: createBatchSegmenter('you'),
+  them: createBatchSegmenter('them')
 };
 
 function pushTranscript(turn) {
@@ -236,9 +265,16 @@ function createWindow() {
   // On Windows, WDA_EXCLUDEFROMCAPTURE requires build 19041+ (Windows 10 May 2020 Update).
   // On older builds we skip it silently to avoid a no-op and send a warning to the renderer.
   const shouldProtect = !process.env.CUE_NO_PROTECT;
+  const applyProtection = (targetWin) => {
+    if (!shouldProtect || !WIN_SUPPORTS_CONTENT_PROTECTION || !targetWin || targetWin.isDestroyed()) return;
+    try { targetWin.setContentProtection(true); } catch (_) { /* ignore */ }
+  };
   if (shouldProtect) {
     if (WIN_SUPPORTS_CONTENT_PROTECTION) {
-      win.setContentProtection(true);
+      applyProtection(win);
+      // Re-assert on show/restore so Windows compositor always preserves WDA_EXCLUDEFROMCAPTURE.
+      win.on('show', () => applyProtection(win));
+      win.on('restore', () => applyProtection(win));
     } else {
       // Will notify the renderer after it loads
       console.log(`[cue] Windows build ${WIN_BUILD} < 19041 — setContentProtection not supported. Window may appear in screen shares.`);
@@ -280,40 +316,69 @@ function createWindow() {
   });
 }
 
-// -------- STT flushing (batch mode fallback) --------
-async function flushChannel(channel) {
-  if (state.transcribing[channel]) return;
-  const chunks = buffers[channel];
-  if (!chunks.length) return;
-  const pcm = Buffer.concat(chunks);
-  buffers[channel] = [];
-  if (pcm.length < MIN_BYTES) return;
-  if (rms16(pcm) < RMS_GATE) return; // silence gate
+// -------- STT batch queue (VAD-segmented, real-time friendly) --------
+function getBatchSTT() {
+  if (!cachedBatchSTT) {
+    cachedBatchSTT = createSTT(store.getSettings());
+  }
+  return cachedBatchSTT;
+}
 
+function enqueueBatchUtterance(channel, pcm) {
+  if (!pcm || pcm.length < MIN_BYTES) return;
+  if (rms16(pcm) < RMS_GATE) return;
+  const q = batchQueues[channel];
+  q.push(pcm);
+  // Drop oldest pending audio if network lags behind live speech
+  while (q.length > MAX_BATCH_QUEUE) q.shift();
+  drainBatchQueue(channel);
+}
+
+async function drainBatchQueue(channel) {
+  if (state.transcribing[channel]) return;
+  const q = batchQueues[channel];
+  if (!q.length) return;
   state.transcribing[channel] = true;
   try {
-    const settings = store.getSettings();
-    const stt = createSTT(settings);
-    if (!stt.available) {
-      if (!sttDisabled) { sttDisabled = true; send('status', { message: 'No transcription key set. Add an OpenAI (Whisper), Deepgram, OpenRouter, or Gemini key in Settings to enable listening. Screen/LeetCode features work without it.' }); }
-      return;
-    }
-    const res = await stt.transcribe(pcm);
-    if (res.error) {
-      handleSttError(res.error, settings);
-      return;
-    }
-    if (res.text && res.text.trim() && res.text.trim().length > 1 && !/^[?!.,;:\-…]+$/.test(res.text.trim())) {
-      const turn = { channel, text: res.text.trim(), ts: Date.now() };
-      pushTranscript(turn);
-      send('transcript', turn);
+    while (q.length > 0 && !sttDisabled) {
+      const pcm = q.shift();
+      const settings = store.getSettings();
+      const stt = getBatchSTT();
+      if (!stt.available) {
+        if (!sttDisabled) {
+          sttDisabled = true;
+          send('status', { message: 'No transcription key set. Add an OpenRouter, OpenAI, Deepgram, or Gemini key in Settings (or .env) to enable listening.' });
+        }
+        q.length = 0;
+        return;
+      }
+      send('stt:status', { channel, status: 'transcribing', provider: stt.providers[0] || 'batch' });
+      const res = await stt.transcribe(pcm);
+      if (res.error) {
+        handleSttError(res.error, settings);
+        q.length = 0;
+        return;
+      }
+      const clean = res.text && res.text.trim();
+      if (clean && clean.length > 1 && !/^[?!.,;:\-…]+$/.test(clean)) {
+        publishTranscript(channel, clean);
+      }
+      send('stt:status', { channel, status: 'ready', provider: res.provider || stt.providers[0] || 'batch' });
     }
   } catch (e) {
     console.log('[stt] error', e && e.message);
-    recordEvent({ level: 'error', event: 'stt_failed', msg: e && e.message ? e.message : String(e), frame: 'flushChannel', context: { channel } });
+    recordEvent({ level: 'error', event: 'stt_failed', msg: e && e.message ? e.message : String(e), frame: 'drainBatchQueue', context: { channel } });
   } finally {
     state.transcribing[channel] = false;
+    if (batchQueues[channel].length > 0 && !sttDisabled) {
+      setImmediate(() => drainBatchQueue(channel));
+    }
   }
+}
+
+function flushActiveBatchSpeech() {
+  batchSegmenters.you.stop();
+  batchSegmenters.them.stop();
 }
 
 function handleSttError(err, settings) {
@@ -339,11 +404,17 @@ function handleSttError(err, settings) {
   }
 }
 
+// Batch mode uses VAD-driven UtteranceSegmenter; start/stop are lightweight resets.
 function startFlushLoop() {
-  if (flushTimer) return;
-  flushTimer = setInterval(() => { flushChannel('you'); flushChannel('them'); }, FLUSH_MS);
+  batchSegmenters.you.reset();
+  batchSegmenters.them.reset();
 }
-function stopFlushLoop() { if (flushTimer) { clearInterval(flushTimer); flushTimer = null; } }
+function stopFlushLoop() {
+  batchSegmenters.you.reset();
+  batchSegmenters.them.reset();
+  batchQueues.you.length = 0;
+  batchQueues.them.length = 0;
+}
 
 // -------- streaming STT setup --------
 function initStreamingSTT() {
@@ -415,18 +486,16 @@ function routeAudio(channel, pcmBuffer) {
     return;
   }
 
-  // Always run through VAD for speech state detection
-  vad[channel].processChunk(buf);
-
-  // Keep pre-speech buffer
-  ringBuffers[channel].write(buf);
-
   if (streamingMode && streamingSTT[channel]) {
+    // Always run through VAD for speech state detection
+    vad[channel].processChunk(buf);
+    // Keep pre-speech buffer
+    ringBuffers[channel].write(buf);
     // Streaming mode: send raw PCM directly to the WebSocket
     streamingSTT[channel].sendAudio(pcmBuffer);
   } else {
-    // Batch mode: accumulate in buffers for periodic flush
-    buffers[channel].push(buf);
+    // Batch mode (OpenRouter / OpenAI / Groq / Gemini): VAD-segmented utterances
+    batchSegmenters[channel].push(buf);
   }
 }
 
@@ -439,6 +508,7 @@ async function setCapturing(active) {
 
   if (active) {
     sttDisabled = false; // reset on re-enable
+    cachedBatchSTT = null;
     const settings = store.getSettings();
     if ((settings.sttProvider || 'auto') === 'local') {
       try {
@@ -474,11 +544,11 @@ async function setCapturing(active) {
   }
 
   state.capturing = false;
-  stopFlushLoop();
+  flushActiveBatchSpeech();
   stopStreamingSTT();
-  buffers.you = []; buffers.them = [];
   vad.you.reset(); vad.them.reset();
   ringBuffers.you.clear(); ringBuffers.them.clear();
+  batchSegmenters.you.reset(); batchSegmenters.them.reset();
   const stoppingLocalTranscriber = localWhisperTranscriber;
   localWhisperTranscriber = null;
   send('capture:state', { active: false, streaming: false, mode: stoppingLocalTranscriber ? 'local' : 'off' });
@@ -502,14 +572,27 @@ async function runFeature(mode, userText) {
   if (!def) return;
   state.busy = true;
   let streamSettled = false; // drop stray tokens from a stream we've already abandoned
+  const abortController = new AbortController();
+  activeStreamAbort = abortController;
   try {
+    // Flush any in-progress speech in batch mode so the latest words are captured
+    if (state.capturing && !streamingMode && !localWhisperTranscriber && (mode === 'meet' || mode === 'say' || mode === 'assist')) {
+      flushActiveBatchSpeech();
+    }
+
     const settings = store.getSettings();
     const llm = createLLM(settings);
+    const packet = buildContextPacket({
+      settings,
+      mode,
+      transcript,
+      userText: userText || '',
+      memory: sessionMemory
+    });
     const userBubble = def.userBubble !== null
       ? def.userBubble
       : (mode === 'ask' ? userText : mode === 'answerThis' ? `"${(userText || '').slice(0, 60)}${userText && userText.length > 60 ? '…' : ''}"` : null);
-    const category = mode !== 'leetcode' ? detectCategory(transcript) : null;
-    send('llm:start', { userBubble, small: !!def.small, category });
+    send('llm:start', { userBubble, small: !!def.small, category: packet.category, roleLabel: packet.roleLabel });
 
     if (!llm.ready) {
       const message = llm.configurationError || ('Complete the ' + settings.provider + ' provider settings. Model: ' + (llm.model || 'unset') + '.');
@@ -534,28 +617,30 @@ async function runFeature(mode, userText) {
       }
     }
 
-    const settingsForPrompt = store.getSettings();
-    const contextBlock = buildInterviewContext(settingsForPrompt, mode, transcript);
-    const system = def.buildSystem ? def.buildSystem(contextBlock, settingsForPrompt.aiRules || '') : (def.system || '');
-    const built = def.build({ transcript, userText: userText || '' });
+    const system = def.buildSystem ? def.buildSystem(packet.contextBlock, settings.aiRules || '') : (def.system || '');
+    const built = def.build({ transcript, userText: userText || '', currentQuestion: packet.currentQuestion });
 
-    // Watchdog: a provider that stalls mid-stream would otherwise hang the await forever,
-    // leaving state.busy = true and wedging every later question until an app restart.
+    // Watchdog: abort stalled streams cleanly so sockets close and state.busy never wedges.
     let watchdog = null;
     let rearm = () => {};
     const stalled = new Promise((_res, reject) => {
       rearm = () => {
         clearTimeout(watchdog);
-        watchdog = setTimeout(() => reject(new Error('the model stopped responding (timed out). Please try again.')), STREAM_INACTIVITY_MS);
+        watchdog = setTimeout(() => {
+          abortController.abort();
+          reject(new Error('the model stopped responding (timed out). Please try again.'));
+        }, STREAM_INACTIVITY_MS);
       };
       rearm();
     });
+    let fullAnswer = '';
     try {
-      await Promise.race([
+      fullAnswer = await Promise.race([
         llm.stream({
           system,
           turns: [{ role: 'user', text: built }],
           imageDataUrl,
+          signal: abortController.signal,
           onToken: (t) => { if (streamSettled) return; rearm(); send('llm:token', { text: t }); }
         }),
         stalled
@@ -564,19 +649,33 @@ async function runFeature(mode, userText) {
       streamSettled = true;
       clearTimeout(watchdog);
     }
+    if (mode !== 'leetcode' && fullAnswer && fullAnswer.trim()) {
+      sessionMemory.recordExchange({
+        question: packet.currentQuestion || userText || def.userBubble || mode,
+        answer: fullAnswer,
+        category: packet.category || 'general',
+        mode
+      });
+    }
     send('llm:done', {});
   } catch (e) {
-    recordEvent({ level: 'error', event: 'llm_failed', msg: e && e.message ? e.message : String(e), frame: 'runFeature', context: { mode, provider: store.getSettings().provider } });
-    send('llm:error', { message: e && e.message ? e.message : String(e) });
+    if (abortController.signal.aborted && e && e.name === 'AbortError') {
+      send('llm:done', {});
+    } else {
+      recordEvent({ level: 'error', event: 'llm_failed', msg: e && e.message ? e.message : String(e), frame: 'runFeature', context: { mode, provider: store.getSettings().provider } });
+      send('llm:error', { message: e && e.message ? e.message : String(e) });
+    }
   } finally {
     streamSettled = true;
+    if (activeStreamAbort === abortController) activeStreamAbort = null;
     state.busy = false;
   }
 }
 
 // -------- IPC --------
 ipcMain.handle('settings:get', () => store.getSettings());
-ipcMain.handle('settings:set', (_e, patch) => { sttDisabled = false; return store.setSettings(patch); });
+ipcMain.handle('settings:set', (_e, patch) => { sttDisabled = false; cachedBatchSTT = null; return store.setSettings(patch); });
+ipcMain.handle('template:compile', (_e, draftSettings) => compilePromptTemplate(draftSettings || store.getSettings()));
 ipcMain.handle('capture:toggle', () => {
   const targetState = !desiredCaptureState;
   desiredCaptureState = targetState;
@@ -632,9 +731,11 @@ ipcMain.handle('platform:info', () => ({
 }));
 ipcMain.handle('transcript:clear', () => {
   transcript.splice(0, transcript.length);
+  sessionMemory.clear();
   return { ok: true };
 });
 ipcMain.on('ask', (_e, payload) => runFeature(payload.mode, payload.text));
+ipcMain.on('ask:cancel', () => { if (activeStreamAbort) activeStreamAbort.abort(); });
 ipcMain.on('mic:pcm', (_e, arrayBuffer) => { if (state.capturing) routeAudio('you', arrayBuffer); });
 ipcMain.on('system:pcm', (_e, arrayBuffer) => { if (state.capturing) routeAudio('them', arrayBuffer); });
 ipcMain.on('mouse:ignore', (_e, v) => { if (win) win.setIgnoreMouseEvents(!!v, { forward: true }); });
@@ -664,7 +765,6 @@ ipcMain.handle('profile:pickDocument', async () => {
     return { canceled: false, error: (e && e.message) || String(e) };
   }
 });
-ipcMain.on('app:quit', () => app.quit());
 ipcMain.handle('applink:state', () => appLinkConsentState());
 ipcMain.handle('applink:revoke', (_e, callerId) => revokeAppLinkCaller(callerId));
 
@@ -769,6 +869,9 @@ function createPermissionsWindow() {
       sandbox: false,
     }
   });
+  if (!process.env.CUE_NO_PROTECT && WIN_SUPPORTS_CONTENT_PROTECTION) {
+    try { permWin.setContentProtection(true); } catch (_) { /* ignore */ }
+  }
   permWin.loadFile(path.join(__dirname, 'renderer', 'permissions.html'));
   permWin.webContents.on('did-finish-load', () => permWin.show());
 }
@@ -848,9 +951,6 @@ app.on('will-quit', () => {
   }
   if (localWhisperTranscriber) localWhisperTranscriber.forceStop().catch(() => {});
 });
-app.on('window-all-closed', () => app.quit());
-
-app.on('will-quit', () => { globalShortcut.unregisterAll(); });
 app.on('window-all-closed', (e) => {
   // Don't quit while the permissions window is open — the user may be in System Settings
   if (permWin) { e.preventDefault(); return; }

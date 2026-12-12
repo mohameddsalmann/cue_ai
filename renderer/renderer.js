@@ -27,6 +27,9 @@
   let whisperOverview = null;
   let busy = false;
   let aiEl = null;       // current streaming <div class="ai-text">
+  let aiTextNode = null; // single text node updated per rAF (avoids per-token DOM thrashing)
+  let aiRawText = '';
+  let aiFlushRaf = 0;
   let caretEl = null;
   let responseCount = 0;
   const MAX_RESPONSES = 20;
@@ -59,7 +62,11 @@
     return html;
   }
 
-  function clearMessages() { messages.innerHTML = ''; aiEl = null; caretEl = null; }
+  function clearMessages() {
+    if (aiFlushRaf) { cancelAnimationFrame(aiFlushRaf); aiFlushRaf = 0; }
+    messages.innerHTML = '';
+    aiEl = null; aiTextNode = null; aiRawText = ''; caretEl = null;
+  }
 
   function addUserBubble(text) {
     const b = document.createElement('div');
@@ -69,13 +76,26 @@
   }
 
   function startAi(small) {
+    if (aiFlushRaf) { cancelAnimationFrame(aiFlushRaf); aiFlushRaf = 0; }
     aiEl = document.createElement('div');
     aiEl.className = 'ai-text' + (small ? ' small' : '');
-    aiEl.dataset.raw = '';
+    aiRawText = '';
+    aiTextNode = document.createTextNode('');
     caretEl = document.createElement('span');
     caretEl.className = 'ai-caret';
+    aiEl.appendChild(aiTextNode);
     aiEl.appendChild(caretEl);
     messages.appendChild(aiEl);
+  }
+
+  function scheduleAiFlush() {
+    if (aiFlushRaf) return;
+    aiFlushRaf = requestAnimationFrame(() => {
+      aiFlushRaf = 0;
+      if (aiTextNode && aiEl && aiEl.isConnected) {
+        aiTextNode.nodeValue = aiRawText;
+      }
+    });
   }
 
   function appendToken(t) {
@@ -84,27 +104,24 @@
       const p = aiEl.parentNode.querySelector('.ai-progress-status');
       if (p) p.classList.add('hidden');
     }
-    aiEl.dataset.raw += t;
-    const span = document.createElement('span');
-    span.className = 'w';
-    span.textContent = t;
-    // Guard: caretEl must be a child of aiEl
-    if (caretEl && caretEl.parentNode === aiEl) {
-      aiEl.insertBefore(span, caretEl);
-    } else {
-      aiEl.appendChild(span);
+    aiRawText += t;
+    if (!aiTextNode) {
+      aiTextNode = document.createTextNode('');
+      if (caretEl && caretEl.parentNode === aiEl) aiEl.insertBefore(aiTextNode, caretEl);
+      else aiEl.appendChild(aiTextNode);
     }
+    scheduleAiFlush();
   }
 
   function finalizeAi() {
+    if (aiFlushRaf) { cancelAnimationFrame(aiFlushRaf); aiFlushRaf = 0; }
     if (!aiEl) return;
     if (aiEl && aiEl.parentNode) {
       const p = aiEl.parentNode.querySelector('.ai-progress-status');
       if (p) p.classList.add('hidden');
     }
-    const raw = aiEl.dataset.raw || '';
-    aiEl.innerHTML = renderMarkdown(raw);
-    aiEl = null; caretEl = null;
+    aiEl.innerHTML = renderMarkdown(aiRawText);
+    aiEl = null; aiTextNode = null; aiRawText = ''; caretEl = null;
   }
 
   let busyFailsafe = null;
@@ -495,6 +512,10 @@
   $('#input-area').addEventListener('click', () => input.focus());
 
   function send() {
+    if (busy) {
+      if (cue.cancelAsk) cue.cancelAsk();
+      return;
+    }
     const text = input.value.trim();
     if (!text) { runMode('assist', ''); return; }
     const wasFromSTT = inputFromSTT;
@@ -649,8 +670,8 @@
       const heard = meetListenHeardText.trim();
       const heardPreview = heard ? `"${heard.slice(0, 80)}${heard.length > 80 ? '…' : ''}"` : '(transcribing…)';
       updateMeetListenProgress(`⚡ Heard: ${heardPreview} — answering using your resume & JD…`, false);
-      // Brief pause to let STT flush any final segment
-      await new Promise(r => setTimeout(r, 450));
+      // Brief pause to let VAD flush any final words
+      await new Promise(r => setTimeout(r, 150));
       updateMeetListenProgress('✓ Generating answer from your resume & job description…', true);
       // 'meet' mode: audio-only, uses resume+JD context from Settings, no screenshot
       await runMode('meet', '');
@@ -745,9 +766,11 @@
   }
 
   // ---- capture: mic (renderer side) — uses AudioWorklet (modern, off-main-thread) ----
-  let audioCtx = null, micStream = null, micWorklet = null;
+  let audioCtx = null, micStream = null, micWorklet = null, micStarting = false;
   async function startMic() {
-    if (micStream) return;
+    if (settings && settings.ignoreMic) return;
+    if (micStream || micStarting) return;
+    micStarting = true;
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -818,6 +841,8 @@
       } else {
         showStatus('Microphone capture could not be started. Check your mic permissions and try again.');
       }
+    } finally {
+      micStarting = false;
     }
   }
   function stopMic() {
@@ -1100,8 +1125,6 @@
       }
       // Don't auto-close sidebar — let user keep it open if they want
     }
-    updateSttStatus({ active, streaming });
-    if (active) { startMic(); } else { stopMic(); stopSystemAudio(); }
     if (active && mode === 'local') {
       sttState = 'local';
       const label = document.getElementById('stt-status');
@@ -1198,12 +1221,20 @@
       sttState = 'streaming';
       const label = document.getElementById('stt-status');
       if (label) { label.textContent = sttState; label.className = 'stt-status stt-streaming'; }
+    } else if (status === 'transcribing') {
+      setLiveDotState('transcribing');
+      const label = document.getElementById('stt-status');
+      if (label && provider) { label.textContent = provider; label.className = 'stt-status stt-streaming'; }
+    } else if (status === 'ready') {
+      setLiveDotState('idle');
+      const label = document.getElementById('stt-status');
+      if (label && provider) { label.textContent = provider; label.className = 'stt-status stt-streaming'; }
     }
   });
   cue.on('vad:state', ({ channel, speaking }) => {
     setLiveDotState(speaking ? 'speaking' : 'idle');
   });
-  cue.on('llm:start', ({ userBubble, small, category }) => {
+  cue.on('llm:start', ({ userBubble, small, category, roleLabel }) => {
     responseCount++;
     if (responseCount > MAX_RESPONSES) {
       const oldest = messages.querySelector('.response-group');
@@ -1225,21 +1256,25 @@
     if (category) {
       const pill = document.createElement('div');
       pill.className = 'category-pill';
-      pill.textContent = category.charAt(0).toUpperCase() + category.slice(1);
+      const catText = category.charAt(0).toUpperCase() + category.slice(1);
+      pill.textContent = roleLabel ? `${catText} · ${roleLabel}` : catText;
       group.appendChild(pill);
     }
     const progressEl = document.createElement('div');
     progressEl.className = 'ai-progress-status';
     const isMeet = userBubble && String(userBubble).toLowerCase().includes('google meet');
     progressEl.innerHTML = '<span class="spinner"></span><span class="progress-msg">' +
-      (isMeet ? 'Listening to Google Meet & generating answer...' : 'Processing audio & generating answer...') +
+      (isMeet ? 'Listening to Google Meet & generating answer...' : 'Generating answer...') +
       '</span>';
     group.appendChild(progressEl);
+    if (aiFlushRaf) { cancelAnimationFrame(aiFlushRaf); aiFlushRaf = 0; }
     aiEl = document.createElement('div');
     aiEl.className = 'ai-text' + (small ? ' small' : '');
-    aiEl.dataset.raw = '';
+    aiRawText = '';
+    aiTextNode = document.createTextNode('');
     caretEl = document.createElement('span');
     caretEl.className = 'ai-caret';
+    aiEl.appendChild(aiTextNode);
     aiEl.appendChild(caretEl);
     group.appendChild(aiEl);
     messages.appendChild(group);
@@ -1253,7 +1288,7 @@
   cue.on('llm:done', () => { finalizeAi(); setBusy(false); });
   cue.on('llm:error', ({ message }) => {
     if (!aiEl) startAi(true);
-    aiEl.dataset.raw = message; finalizeAi(); setBusy(false);
+    aiRawText = message; finalizeAi(); setBusy(false);
   });
   cue.on('transcript', ({ channel, text }) => {
     if (!text || text.trim().length < 2 || /^[?!.,;:\-…]+$/.test(text.trim())) return;
@@ -1318,6 +1353,44 @@
   }
   const aiRulesEl = document.getElementById('ai-rules');
   if (aiRulesEl) aiRulesEl.addEventListener('input', updateAiRulesCounter);
+
+  function updatePromptTemplateCounter() {
+    const el = document.getElementById('prompt-template');
+    const counter = document.getElementById('prompt-template-count');
+    if (!el || !counter) return;
+    const n = el.value.length;
+    const cap = 3000;
+    counter.textContent = String(n);
+    counter.classList.toggle('over', n >= cap);
+    counter.parentElement.classList.toggle('s-counter-warn', n >= cap - 150);
+  }
+  const promptTemplateEl = document.getElementById('prompt-template');
+  if (promptTemplateEl) promptTemplateEl.addEventListener('input', updatePromptTemplateCounter);
+
+  const loadRoleTemplateBtn = document.getElementById('load-role-template-btn');
+  if (loadRoleTemplateBtn) {
+    loadRoleTemplateBtn.addEventListener('click', async () => {
+      if (!cue.compilePromptTemplate || !$('#prompt-template')) return;
+      const draft = {
+        customRoleTitle: ($('#custom-role-title') && $('#custom-role-title').value.trim()) || '',
+        jobDescription: ($('#job-description') && $('#job-description').value.trim()) || '',
+        resumeText: ($('#resume-text') && $('#resume-text').value.trim()) || ''
+      };
+      try {
+        $('#prompt-template').value = await cue.compilePromptTemplate(draft);
+        updatePromptTemplateCounter();
+      } catch (_) { /* ignore */ }
+    });
+  }
+  const clearRoleTemplateBtn = document.getElementById('clear-role-template-btn');
+  if (clearRoleTemplateBtn) {
+    clearRoleTemplateBtn.addEventListener('click', () => {
+      if ($('#prompt-template')) {
+        $('#prompt-template').value = '';
+        updatePromptTemplateCounter();
+      }
+    });
+  }
   function updatePrepStatus() {
     if (!settings) return;
     const fields = {
@@ -1376,16 +1449,14 @@
 
   // ---- settings ----------------------------------------------------------
   const scrim = $('#settings-scrim');
-  function openSettings() { fillSettings(); scrim.classList.remove('hidden'); }
-  async function closeSettings() {
-    if (await saveSettings()) scrim.classList.add('hidden');
-  }
   function openSettings() {
     fillSettings();
     scrim.classList.remove('hidden');
     refreshWhisperModels();
   }
-  function closeSettings() { saveSettings(); scrim.classList.add('hidden'); }
+  async function closeSettings() {
+    if (await saveSettings()) scrim.classList.add('hidden');
+  }
   $('#more-btn').addEventListener('click', openSettings);
   $('#s-close').addEventListener('click', () => { void closeSettings(); });
   scrim.addEventListener('click', (e) => { if (e.target === scrim) void closeSettings(); });
@@ -1432,7 +1503,12 @@
     document.querySelectorAll('#stt-provider-seg button').forEach((button) => {
       button.classList.toggle('on', button.dataset.sttProvider === (settings.sttProvider || 'auto'));
     });
-    if ($('#stt-model-select')) $('#stt-model-select').value = settings.sttModel || 'qwen/qwen3-asr-flash-2026-02-10';
+    if ($('#stt-model-select')) {
+      const currentSttModel = settings.sttModel === 'qwen/qwen3-asr-flash-2026-02-10'
+        ? 'microsoft/mai-transcribe-2'
+        : (settings.sttModel || 'microsoft/mai-transcribe-2');
+      $('#stt-model-select').value = currentSttModel;
+    }
     $('#ignore-mic-check').checked = !!settings.ignoreMic;
     const localWhisper = settings.localWhisper || { modelId: 'base.en', language: 'auto', threads: 0 };
     $('#whisper-language').value = localWhisper.language || 'auto';
@@ -1445,7 +1521,10 @@
     $('#why-company').value = settings.whyCompany || '';
     $('#why-leaving').value = settings.whyLeaving || '';
     $('#work-style').value = settings.workStyle || '';
-    // Style tab
+    // Style & Prompt Template tab
+    if ($('#custom-role-title')) $('#custom-role-title').value = settings.customRoleTitle || '';
+    if ($('#prompt-template')) $('#prompt-template').value = settings.promptTemplate || '';
+    updatePromptTemplateCounter();
     $('#ai-rules').value = settings.aiRules || '';
     updateAiRulesCounter();
     // Q&A tab
@@ -1705,6 +1784,7 @@
     settings.models[settings.provider].smart = $('#model-smart').value.trim();
     // Transcription
     if ($('#stt-model-select')) settings.sttModel = $('#stt-model-select').value;
+    if ($('#ignore-mic-check')) settings.ignoreMic = !!$('#ignore-mic-check').checked;
     if (!settings.localWhisper) settings.localWhisper = {};
     settings.localWhisper.modelId = $('#whisper-model').value || settings.localWhisper.modelId || 'base.en';
     settings.localWhisper.language = $('#whisper-language').value || 'auto';
@@ -1717,7 +1797,9 @@
     settings.whyCompany = $('#why-company').value.trim();
     settings.whyLeaving = $('#why-leaving').value.trim();
     settings.workStyle = $('#work-style').value.trim();
-    // Style tab
+    // Style & Prompt Template tab
+    if ($('#custom-role-title')) settings.customRoleTitle = $('#custom-role-title').value.trim();
+    if ($('#prompt-template')) settings.promptTemplate = $('#prompt-template').value.trim();
     settings.aiRules = $('#ai-rules').value.trim();
     // Q&A
     settings.salaryTarget = $('#salary-target').value.trim();
@@ -1753,13 +1835,23 @@
   });
 
   // ---- click-through: only the UI blocks the mouse; empty gaps pass to your screen ----
+  // Throttled with requestAnimationFrame so rapid mouse movement never causes layout thrashing.
   let ignoring = null;
+  let hoverRaf = 0;
+  let lastMouseX = 0;
+  let lastMouseY = 0;
   function setIgnore(v) { if (v !== ignoring) { ignoring = v; cue.setIgnoreMouse(v); } }
   document.addEventListener('mousemove', (e) => {
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    const overUI = !!(el && el.closest && el.closest('#toolbar, #panel-wrap, #transcript-sidebar, #settings-scrim, #onboard-scrim, #consent-scrim'));
-    setIgnore(!overUI);
-  });
+    lastMouseX = e.clientX;
+    lastMouseY = e.clientY;
+    if (hoverRaf) return;
+    hoverRaf = requestAnimationFrame(() => {
+      hoverRaf = 0;
+      const el = document.elementFromPoint(lastMouseX, lastMouseY);
+      const overUI = !!(el && el.closest && el.closest('#toolbar, #panel-wrap, #transcript-sidebar, #settings-scrim, #onboard-scrim, #consent-scrim'));
+      setIgnore(!overUI);
+    });
+  }, { passive: true });
   setIgnore(true); // start fully click-through; hovering the panel re-enables it
 
   // ---- assistant access request ------------------------------------------

@@ -5,7 +5,7 @@
 class CueAudioProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this._bufferSize = 4096; // accumulate before sending (matches old ScriptProcessor)
+    this._bufferSize = 1920; // 120ms @ 16kHz (exact 4x 30ms VAD frames — half the previous latency)
     this._buffer = new Float32Array(this._bufferSize);
     this._writeIndex = 0;
   }

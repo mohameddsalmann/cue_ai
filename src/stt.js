@@ -24,9 +24,15 @@ function looksLikeHallucination(raw) {
 
 function buildVocabPrompt(settings) {
   const s = settings || {};
-  const text = (s.resumeText || '') + ' ' + (s.jobDescription || '');
+  const text = [s.customRoleTitle || '', s.jobDescription || '', s.resumeText || ''].join(' ');
   const proper = Array.from(new Set(text.match(/\b([A-Z][a-zA-Z0-9+.#]{2,}|[A-Z]{2,6})\b/g) || []));
-  let prompt = BASE_VOCAB + (proper.length ? ', ' + proper.slice(0, 60).join(', ') : '');
+  const parts = [];
+  if (proper.length) parts.push(proper.slice(0, 60).join(', '));
+  // Only append generic tech vocab if user has no domain terms or mentions engineering/cloud terms
+  if (!proper.length || /\b(aws|azure|gcp|eks|ecs|kubernetes|docker|terraform|devops|sre|ci\/cd|api|sql|python|node|react)\b/i.test(text)) {
+    parts.push(BASE_VOCAB);
+  }
+  let prompt = parts.join(', ');
   if (prompt.length > 850) prompt = prompt.slice(0, 850);
   return prompt;
 }
@@ -44,6 +50,66 @@ async function transcribeOpenAI(apiKey, wav, model, baseURL, prompt) {
     prompt: prompt || ''
   });
   return (res.text || '').trim();
+}
+
+async function transcribeOpenRouter(apiKey, wav, model, baseURL, vocabPrompt, fetchImpl) {
+  const endpointBase = String(baseURL || process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+  const url = `${endpointBase}/audio/transcriptions`;
+  const doFetch = fetchImpl || globalThis.fetch;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    const body = {
+      model: model || 'microsoft/mai-transcribe-2',
+      input_audio: {
+        data: wav.toString('base64'),
+        format: 'wav'
+      }
+    };
+    if (vocabPrompt) body.prompt = vocabPrompt;
+    const res = await doFetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      let detail = `${res.status} ${res.statusText || 'OpenRouter STT error'}`.trim();
+      let code = null;
+      try {
+        const errJson = await res.json();
+        const msg = errJson && errJson.error && errJson.error.message;
+        if (msg) detail = msg;
+        if (errJson && errJson.error && errJson.error.code) code = errJson.error.code;
+      } catch (_) {
+        try {
+          const txt = await res.text();
+          if (txt) detail = txt.slice(0, 240);
+        } catch (__) { /* ignore */ }
+      }
+      const err = new Error(detail);
+      err.status = res.status;
+      if (code) err.code = code;
+      throw err;
+    }
+    const data = await res.json();
+    const text = typeof data === 'string'
+      ? data
+      : (data && (data.text || (data.transcript) || (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content))) || '';
+    return String(text).trim();
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      const timeoutErr = new Error('OpenRouter transcription timed out (12s).');
+      timeoutErr.code = 'ETIMEDOUT';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function transcribeGemini(apiKey, wav) {
@@ -71,7 +137,10 @@ function createSTT(settings) {
     chain.push({ p: 'openai', fn: (wav) => transcribeOpenAI(openaiKey, wav, settings.sttModel, undefined, vocabPrompt) });
   }
   if ((selectedProvider === 'auto' || selectedProvider === 'openrouter') && openrouterKey) {
-    chain.push({ p: 'openrouter', fn: (wav) => transcribeOpenAI(openrouterKey, wav, settings.sttModel || 'qwen/qwen3-asr-flash-2026-02-10', 'https://openrouter.ai/api/v1', vocabPrompt) });
+    const openrouterModel = (!settings.sttModel || settings.sttModel === 'qwen/qwen3-asr-flash-2026-02-10')
+      ? 'microsoft/mai-transcribe-2'
+      : settings.sttModel;
+    chain.push({ p: 'openrouter', fn: (wav) => transcribeOpenRouter(openrouterKey, wav, openrouterModel, process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1', vocabPrompt, settings._fetch) });
   }
   if ((selectedProvider === 'auto' || selectedProvider === 'groq') && groqKey) {
     chain.push({ p: 'groq', fn: (wav) => transcribeOpenAI(groqKey, wav, 'whisper-large-v3-turbo', 'https://api.groq.com/openai/v1', vocabPrompt) });
@@ -119,4 +188,4 @@ function createSTT(settings) {
   };
 }
 
-module.exports = { createSTT, looksLikeHallucination, buildVocabPrompt };
+module.exports = { createSTT, looksLikeHallucination, buildVocabPrompt, transcribeOpenRouter };
