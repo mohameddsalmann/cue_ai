@@ -373,16 +373,19 @@
     updateQuestionReadyState();
     updateSendButtonState(); // FIX #9: Update send button state
 
-    // Reset the idle timer — after 2s of silence, check if question is complete
+    // Reset the idle timer — after 1.6s of silence, mark question ready (and auto-send if Auto mode is ON)
     clearTimeout(questionFinalizeTimer);
     questionFinalizeTimer = setTimeout(() => {
       if (isLikelyCompleteQuestion(input.value)) {
         composer.classList.add('stt-ready');
         updateSendButtonState(); // FIX #9: Update send button when ready
-        // Subtle notification that question is ready
-        showToast('Press Enter to answer', 2500);
+        if (autoSendEnabled && !busy && input.value.trim()) {
+          send();
+        } else {
+          showToast('Press Enter to send to AI', 2500);
+        }
       }
-    }, 1800);
+    }, 1600);
 
     // After 8s of no new words, save to history and keep stable
     clearTimeout(sttFillTimer);
@@ -587,6 +590,18 @@
     await cue.settingsSet({ smart: settings.smart });
   });
 
+  // Auto-send toggle (OFF by default: transcribe live to screen/input so user sends manually;
+  // when ON, automatically sends completed questions to the AI).
+  let autoSendEnabled = false;
+  const autoSendBtn = $('#auto-send-toggle');
+  if (autoSendBtn) {
+    autoSendBtn.addEventListener('click', () => {
+      autoSendEnabled = !autoSendEnabled;
+      autoSendBtn.classList.toggle('on', autoSendEnabled);
+      showToast(autoSendEnabled ? 'Auto-send ON — questions send automatically' : 'Auto-send OFF — press Enter to send', 2200);
+    });
+  }
+
   // Hide / collapse
   function toggleHide() {
     const collapsed = $('#panel').classList.toggle('collapsed');
@@ -609,134 +624,41 @@
     if (turningOn && !active) stopSystemAudio();
   });
 
-  // ---- Meet Listen button: capture meeting audio → resume+JD-aware AI answer ----
-  // Uses 'meet' mode which: reads resume & job description from Settings,
-  // uses the live transcript (what the interviewer just said), and generates
-  // a first-person answer without needing a screenshot.
+  // ---- Listen button: continuous real-time system-audio transcription ----
+  // Captures ANY audio playing on the computer (YouTube, Google Meet, Zoom, Teams, videos),
+  // shows the live transcript immediately in the sidebar & input box, and lets the user
+  // press Enter / Send whenever they want (or auto-sends if Auto toggle is ON).
+  // Never fires an empty "Answer Google Meet Question" request on its own.
   const meetListenBtn = document.getElementById('meet-listen-btn');
-  let meetListenActive = false;
-  let meetListenProgressEl = null;
-  let meetListenTimer = null;
-  let meetListenHeardText = ''; // accumulates what was heard during this window
-  const MEET_LISTEN_DURATION_MS = 8000; // listen for 8s then auto-send
 
-  function setMeetListenState(state) {
-    // state: 'idle' | 'listening' | 'processing'
+  function setMeetListenState(listenState) {
     if (!meetListenBtn) return;
     meetListenBtn.classList.remove('listening', 'processing');
     const label = meetListenBtn.querySelector('.meet-listen-label');
-    if (state === 'listening') {
+    if (listenState === 'listening') {
       meetListenBtn.classList.add('listening');
-      if (label) label.textContent = 'Listening…';
-    } else if (state === 'processing') {
+      if (label) label.textContent = 'Listening';
+    } else if (listenState === 'processing') {
       meetListenBtn.classList.add('processing');
-      if (label) label.textContent = 'Processing…';
+      if (label) label.textContent = 'Transcribing…';
     } else {
       if (label) label.textContent = 'Listen';
     }
   }
 
-  function showMeetListenProgress(msg) {
-    removeMeetListenProgress();
-    meetListenProgressEl = document.createElement('div');
-    meetListenProgressEl.className = 'meet-listen-progress';
-    meetListenProgressEl.innerHTML = '<span class="progress-dot"></span><span class="progress-text">' + esc(msg) + '</span>';
-    messages.appendChild(meetListenProgressEl);
-    messages.scrollTop = messages.scrollHeight;
-  }
-
-  function updateMeetListenProgress(msg, done) {
-    if (!meetListenProgressEl) return;
-    const txt = meetListenProgressEl.querySelector('.progress-text');
-    if (txt) txt.textContent = msg;
-    if (done) meetListenProgressEl.classList.add('done');
-  }
-
-  function removeMeetListenProgress() {
-    if (meetListenProgressEl && meetListenProgressEl.parentNode) {
-      meetListenProgressEl.remove();
-    }
-    meetListenProgressEl = null;
-  }
-
-  async function stopMeetListen(sendToAI) {
-    meetListenActive = false;
-    clearTimeout(meetListenTimer);
-    setMeetListenState('idle');
-
-    if (sendToAI) {
-      setMeetListenState('processing');
-      // Show what was heard so user can confirm
-      const heard = meetListenHeardText.trim();
-      const heardPreview = heard ? `"${heard.slice(0, 80)}${heard.length > 80 ? '…' : ''}"` : '(transcribing…)';
-      updateMeetListenProgress(`⚡ Heard: ${heardPreview} — answering using your resume & JD…`, false);
-      // Brief pause to let VAD flush any final words
-      await new Promise(r => setTimeout(r, 150));
-      updateMeetListenProgress('✓ Generating answer from your resume & job description…', true);
-      // 'meet' mode: audio-only, uses resume+JD context from Settings, no screenshot
-      await runMode('meet', '');
-    } else {
-      removeMeetListenProgress();
-    }
-
-    // Reset after a short delay so the user can see the done state
-    setTimeout(() => {
-      setMeetListenState('idle');
-      removeMeetListenProgress();
-      meetListenHeardText = '';
-    }, 3500);
-  }
-
-  // Accumulate transcript text heard during a listen window
-  function onMeetListenTranscript(channel, text) {
-    if (!meetListenActive) return;
-    // Only track "them" channel (interviewer), not mic (you)
-    if (channel !== 'them') return;
-    meetListenHeardText = meetListenHeardText ? meetListenHeardText + ' ' + text : text;
-    // Live-update the progress bubble with what we're hearing
-    const preview = meetListenHeardText.slice(-120);
-    updateMeetListenProgress(`🎧 Hearing: "${preview}${meetListenHeardText.length > 120 ? '…' : ''}"`, false);
-  }
-
-  // Hook into stt:final to capture transcript during listen window
-  cue.on('stt:final', ({ channel, text }) => {
-    onMeetListenTranscript(channel, text);
-  });
-
   if (meetListenBtn) {
     meetListenBtn.addEventListener('click', async () => {
-      if (meetListenActive) {
-        // Second click: stop and send immediately
-        await stopMeetListen(true);
-        return;
+      const turningOn = !$('#stop-btn').classList.contains('active');
+      if (turningOn) {
+        try { await startSystemAudio(); } catch (_) { /* handled inside startSystemAudio */ }
       }
-
-      // Make sure system audio capture is active
-      const stopBtnActive = $('#stop-btn').classList.contains('active');
-      if (!stopBtnActive) {
-        try { await startSystemAudio(); } catch (_) {}
-        await cue.captureToggle();
+      const active = await cue.captureToggle();
+      if (turningOn && !active) {
+        stopSystemAudio();
+      } else if (active) {
+        showSidebar();
+        showToast('Listening to system audio (YouTube / Meet / Zoom)…', 2500);
       }
-
-      meetListenActive = true;
-      meetListenHeardText = '';
-      setMeetListenState('listening');
-
-      // Check if settings have resume/JD configured
-      const hasResume = settings && settings.resumeText && settings.resumeText.trim().length > 0;
-      const hasJD = settings && settings.jobDescription && settings.jobDescription.trim().length > 0;
-      const contextNote = hasResume || hasJD
-        ? ` · Using your ${[hasResume ? 'resume' : '', hasJD ? 'JD' : ''].filter(Boolean).join(' & ')}`
-        : ' · ⚠️ Add resume/JD in Settings for better answers';
-
-      showMeetListenProgress('🎧 Listening to meeting audio…' + contextNote + ' (click again to send early)');
-
-      // Auto-send after MEET_LISTEN_DURATION_MS
-      meetListenTimer = setTimeout(async () => {
-        if (meetListenActive) {
-          await stopMeetListen(true);
-        }
-      }, MEET_LISTEN_DURATION_MS);
     });
   }
 
@@ -795,17 +717,22 @@
       }
       cue.log('mic stream started: track=' + (track.label || '(no label — permission may be stale)') + ' muted=' + track.muted);
       audioCtx = new AudioContext({ sampleRate: 16000 });
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
 
       // Use AudioWorklet for low-latency, off-main-thread processing
       try {
         await audioCtx.audioWorklet.addModule('audio-worklet-processor.js');
         const source = audioCtx.createMediaStreamSource(micStream);
-        micWorklet = new AudioWorkletNode(audioCtx, 'cue-audio-processor');
-        micWorklet.port.onmessage = (e) => {
+        const workletNode = new AudioWorkletNode(audioCtx, 'cue-audio-processor');
+        const sink = audioCtx.createGain();
+        sink.gain.value = 0; // silent sink keeps Chromium pulling audio frames continuously
+        workletNode.port.onmessage = (e) => {
           cue.micPcm(e.data);
         };
-        source.connect(micWorklet);
-        // Don't connect to destination — we just capture, don't play
+        source.connect(workletNode);
+        workletNode.connect(sink);
+        sink.connect(audioCtx.destination);
+        micWorklet = { _worklet: true, node: source, worklet: workletNode, sink };
         cue.log('mic AudioWorklet processor attached');
       } catch (workletErr) {
         // Fallback to ScriptProcessor if AudioWorklet fails (shouldn't happen in Electron 33+)
@@ -850,6 +777,11 @@
       if (micWorklet._legacy) {
         micWorklet.proc.disconnect(); micWorklet.proc.onaudioprocess = null;
         micWorklet.node.disconnect(); micWorklet.sink.disconnect();
+      } else if (micWorklet._worklet) {
+        micWorklet.worklet.port.onmessage = null;
+        micWorklet.node.disconnect();
+        micWorklet.worklet.disconnect();
+        micWorklet.sink.disconnect();
       } else {
         micWorklet.disconnect();
       }
@@ -887,17 +819,23 @@
       }
       sysStream = stream;
       sysCtx = new AudioContext({ sampleRate: 16000 });
+      if (sysCtx.state === 'suspended') await sysCtx.resume();
 
-      // Use AudioWorklet for system audio too
+      // Use AudioWorklet for system audio too (with a 0-gain sink so Chromium always pulls frames)
       try {
         await sysCtx.audioWorklet.addModule('audio-worklet-processor.js');
         const source = sysCtx.createMediaStreamSource(new MediaStream(tracks));
-        sysWorklet = new AudioWorkletNode(sysCtx, 'cue-audio-processor');
-        sysWorklet.port.onmessage = (e) => {
+        const workletNode = new AudioWorkletNode(sysCtx, 'cue-audio-processor');
+        const sink = sysCtx.createGain();
+        sink.gain.value = 0;
+        workletNode.port.onmessage = (e) => {
           cue.systemPcm(e.data);
         };
-        source.connect(sysWorklet);
-        cue.log('system audio: AudioWorklet capturing loopback');
+        source.connect(workletNode);
+        workletNode.connect(sink);
+        sink.connect(sysCtx.destination);
+        sysWorklet = { _worklet: true, node: source, worklet: workletNode, sink };
+        cue.log('system audio: AudioWorklet capturing loopback (' + (tracks[0].label || 'system loopback') + ')');
       } catch (workletErr) {
         // Fallback to ScriptProcessor
         cue.log('system audio AudioWorklet failed, using ScriptProcessor: ' + workletErr.message);
@@ -926,6 +864,11 @@
       if (sysWorklet._legacy) {
         sysWorklet.proc.disconnect(); sysWorklet.proc.onaudioprocess = null;
         sysWorklet.node.disconnect(); sysWorklet.sink.disconnect();
+      } else if (sysWorklet._worklet) {
+        sysWorklet.worklet.port.onmessage = null;
+        sysWorklet.node.disconnect();
+        sysWorklet.worklet.disconnect();
+        sysWorklet.sink.disconnect();
       } else {
         sysWorklet.disconnect();
       }
@@ -1102,6 +1045,7 @@
   cue.on('capture:state', ({ active, streaming, mode }) => {
     setLiveDotState(active ? 'idle' : 'off');
     $('#stop-btn').classList.toggle('active', active);
+    setMeetListenState(active ? 'listening' : 'idle');
     // FIX #4: Add .listening class to composer when capture is active
     composer.classList.toggle('listening', active);
     // Update history button to show active state when listening
@@ -1109,12 +1053,9 @@
     if (historyBtn) {
       historyBtn.classList.toggle('listening', active);
     }
-    // startSystemAudio() is called directly from the stop-button click handler
-    // so that the getDisplayMedia request has a fresh user gesture.
-    // Here we only start the mic (no gesture required) and stop everything on deactivate.
     if (active) {
       startMic();
-      // Don't auto-open sidebar — user can toggle it manually
+      showSidebar(); // Show live transcript on screen immediately while listening
     } else {
       stopMic();
       stopSystemAudio();
@@ -1123,7 +1064,6 @@
         interimEl.textContent = '';
         interimEl.classList.remove('show');
       }
-      // Don't auto-close sidebar — let user keep it open if they want
     }
     if (active && mode === 'local') {
       sttState = 'local';

@@ -56,59 +56,73 @@ async function transcribeOpenRouter(apiKey, wav, model, baseURL, vocabPrompt, fe
   const endpointBase = String(baseURL || process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
   const url = `${endpointBase}/audio/transcriptions`;
   const doFetch = fetchImpl || globalThis.fetch;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
-  try {
-    const body = {
-      model: model || 'microsoft/mai-transcribe-2',
-      input_audio: {
-        data: wav.toString('base64'),
-        format: 'wav'
-      }
-    };
-    if (vocabPrompt) body.prompt = vocabPrompt;
-    const res = await doFetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
-    if (!res.ok) {
-      let detail = `${res.status} ${res.statusText || 'OpenRouter STT error'}`.trim();
-      let code = null;
-      try {
-        const errJson = await res.json();
-        const msg = errJson && errJson.error && errJson.error.message;
-        if (msg) detail = msg;
-        if (errJson && errJson.error && errJson.error.code) code = errJson.error.code;
-      } catch (_) {
+  const resolvedModel = model || 'microsoft/mai-transcribe-2';
+  const supportsPrompt = /whisper/i.test(resolvedModel);
+
+  const runRequest = async (includePrompt) => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const body = {
+        model: resolvedModel,
+        input_audio: {
+          data: wav.toString('base64'),
+          format: 'wav'
+        }
+      };
+      if (includePrompt && vocabPrompt) body.prompt = vocabPrompt;
+      const res = await doFetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+      if (!res.ok) {
+        let detail = `${res.status} ${res.statusText || 'OpenRouter STT error'}`.trim();
+        let code = null;
         try {
-          const txt = await res.text();
-          if (txt) detail = txt.slice(0, 240);
-        } catch (__) { /* ignore */ }
+          const errJson = await res.json();
+          const msg = errJson && errJson.error && errJson.error.message;
+          if (msg) detail = msg;
+          if (errJson && errJson.error && errJson.error.code) code = errJson.error.code;
+        } catch (_) {
+          try {
+            const txt = await res.text();
+            if (txt) detail = txt.slice(0, 240);
+          } catch (__) { /* ignore */ }
+        }
+        const err = new Error(detail);
+        err.status = res.status;
+        if (code) err.code = code;
+        throw err;
       }
-      const err = new Error(detail);
-      err.status = res.status;
-      if (code) err.code = code;
+      const data = await res.json();
+      const text = typeof data === 'string'
+        ? data
+        : (data && (data.text || data.transcript || (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content))) || '';
+      return String(text).trim();
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        const timeoutErr = new Error('OpenRouter transcription timed out (12s).');
+        timeoutErr.code = 'ETIMEDOUT';
+        throw timeoutErr;
+      }
       throw err;
+    } finally {
+      clearTimeout(timeout);
     }
-    const data = await res.json();
-    const text = typeof data === 'string'
-      ? data
-      : (data && (data.text || (data.transcript) || (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content))) || '';
-    return String(text).trim();
+  };
+
+  try {
+    return await runRequest(supportsPrompt);
   } catch (err) {
-    if (err && err.name === 'AbortError') {
-      const timeoutErr = new Error('OpenRouter transcription timed out (12s).');
-      timeoutErr.code = 'ETIMEDOUT';
-      throw timeoutErr;
+    if (supportsPrompt && vocabPrompt && err && err.status === 400) {
+      return await runRequest(false);
     }
     throw err;
-  } finally {
-    clearTimeout(timeout);
   }
 }
 

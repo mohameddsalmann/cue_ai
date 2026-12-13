@@ -34,7 +34,7 @@ test('transcribeOpenRouter sends JSON input_audio payload to OpenRouter transcri
   assert.equal(body.model, 'microsoft/mai-transcribe-2');
   assert.equal(body.input_audio.format, 'wav');
   assert.equal(body.input_audio.data, wav.toString('base64'));
-  assert.equal(body.prompt, 'Redis, Kafka');
+  assert.equal(body.prompt, undefined, 'non-whisper OpenRouter models should not receive unsupported top-level prompt');
 });
 
 test('createSTT with openrouter filters hallucination artifacts and maps HTTP errors cleanly', async () => {

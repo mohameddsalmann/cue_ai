@@ -396,8 +396,9 @@ function handleSttError(err, settings) {
   if (sttDisabled) return;
   const isQuota = err.status === 429 || err.code === 'RESOURCE_EXHAUSTED' || (err.message && err.message.includes('Quota exceeded'));
   const noAccess = err.status === 403 || err.status === 401 || err.code === 'model_not_found' || isQuota;
-  sttDisabled = true; // stop hammering the API every few seconds
+  // Only permanently halt STT on auth/quota/missing-model errors; transient timeouts or bad chunks should recover automatically.
   if (noAccess) {
+    sttDisabled = true;
     send('status', { message: `Transcription off: your ${err.provider} key was rejected or hit a quota limit. Update your key in Settings to resume.` });
   } else {
     send('status', { message: 'Transcription error (' + err.provider + '): ' + err.message });
@@ -886,15 +887,13 @@ function launchApp() {
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(allowMedia(permission)));
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowMedia(permission));
 
-  // System-audio loopback for getDisplayMedia: hand back a screen source with 'loopback'
-  // audio so the renderer can capture what's playing (Zoom/Meet) using cue's own grant.
+  // System-audio loopback for getDisplayMedia: Electron 33 requires audio: 'loopback'
+  // (NOT boolean `true`) on Windows WASAPI loopback so ALL computer audio (YouTube,
+  // Google Meet, Zoom, Teams, local media) is captured cleanly.
   session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
     desktopCapturer.getSources({ types: ['screen'] }).then((sources) => {
       if (!sources.length) return callback();
-      const request = { video: sources[0] };
-      if (isWindows) request.audio = true;
-      else request.audio = 'loopback';
-      callback(request);
+      callback({ video: sources[0], audio: 'loopback' });
     }).catch(() => callback());
   }, { useSystemPicker: false });
 
